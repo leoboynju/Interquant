@@ -1,0 +1,45 @@
+# Install the CUDA PyTorch and torchvision wheels using setup.sh first.
+torch==2.8.0+cu128
+torchvision==0.23.0+cu128
+triton==3.4.0
+transformers==4.53.2
+accelerate==1.13.0
+safetensors==0.7.0
+numpy==1.26.4
+scipy==1.15.3
+matplotlib==3.9.4
+termcolor>=2.4
+tqdm>=4.66
+
+# OpenPI configuration and checkpoint conversion (CPU JAX).
+jax==0.5.3
+flax==0.10.2
+chex==0.1.90
+optax==0.2.4
+orbax-checkpoint==0.11.13
+tensorstore==0.1.74
+ml-dtypes==0.4.1
+augmax==0.4.1
+beartype==0.19.0
+dm-tree==0.1.10
+einops==0.8.1
+jaxtyping==0.2.36
+ml-collections>=1.0,<2
+numpydantic==1.6.9
+sentencepiece==0.2.0
+tqdm-loggable==0.4.1
+tyro==0.9.22
+fsspec==2025.3.0
+pillow==11.2.1
+pyarrow==20.0.0
+huggingface-hub==0.36.2
+
+# LIBERO simulation.
+robosuite==1.4.1
+mujoco==3.2.3
+bddl==1.0.1
+future==1.0.0
+gym==0.25.2
+easydict==1.9
+PyYAML>=6,<7
+opencv-python==4.11.0.86
