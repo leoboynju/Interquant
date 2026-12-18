@@ -1,5 +1,6 @@
 """InterQuant calibration protocol and LIBERO observation sampling."""
 
+import hashlib
 import io
 import json
 import math
@@ -29,6 +30,29 @@ def root_rows(name):
 
 def root_batches(name, nobs):
     return math.ceil(nobs * runtime.DENOISE_STEPS * root_rows(name) / runtime.ROOT_BATCH_ROWS)
+
+
+def language_digests(layers):
+    """Prefix i uses the packed language weights through i, independent of file timestamps."""
+    digest = hashlib.sha256()
+    sources = []
+    for layer, packed in enumerate(layers):
+        for name, entry in sorted(packed.items()):
+            for field, value in sorted(entry.items()):
+                if field in runtime.PACKED_FIELDS:
+                    array = np.ascontiguousarray(value)
+                    digest.update(json.dumps([layer, name, field, array.dtype.str, array.shape]).encode())
+                    digest.update(array)
+                else:
+                    digest.update(json.dumps([layer, name, field, value]).encode())
+        sources.append(digest.hexdigest())
+    return sources
+
+
+def check_expert_source(report, source, path):
+    if report.get("language_sha256") != source:
+        raise ValueError(f"missing or mismatched language weights for {path}; move the affected expert blocks "
+                         "aside and rerun calibrate prefix and calibrate expert")
 
 
 def check_root_values(name, shape, weight, entry):
@@ -88,7 +112,11 @@ def check_block(report, observations, calls, path, *, epochs=(2, 2)):
     if report["observations"] != observations or report["calls"] != calls:
         raise ValueError(f"wrong calibration sample count: {path}")
     for stage, count in zip(("stage1", "stage2"), epochs, strict=True):
-        if report[stage]["epochs"] != count or report[stage]["updates"] != count * calls:
+        # Older zero-epoch runs stored an explicit null for the skipped stage.
+        if count == 0 and stage in report and report[stage] is None:
+            continue
+        saved = report.get(stage)
+        if not isinstance(saved, dict) or saved.get("epochs") != count or saved.get("updates") != count * calls:
             raise ValueError(f"wrong correction budget: {path}")
 
 

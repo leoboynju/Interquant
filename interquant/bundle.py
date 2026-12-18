@@ -6,6 +6,8 @@ The directory includes unquantized tensors, packed layers, config, norm and toke
 
 import ctypes
 import dataclasses
+import errno
+import hashlib
 import json
 import math
 import os
@@ -15,6 +17,7 @@ import stat
 import tempfile
 import threading
 import time
+from contextlib import ExitStack
 
 import torch
 from safetensors import safe_open
@@ -27,8 +30,10 @@ from interquant.calibration.recipe import (
     PROTOCOL,
     RELEASE_VISION,
     check_block,
+    check_expert_source,
     check_recipe,
     check_root_values,
+    language_digests,
     root_batches,
 )
 
@@ -65,11 +70,14 @@ def build(modules, bits, out, directory=ARTIFACTS, kv_directory=runtime.KV_ARTIF
     for destination in (out, sm89_out):
         if destination is not None and os.path.lexists(destination):
             raise FileExistsError(destination)
-    paths = list(artifact_paths(modules, bits, directory, kv_directory))
+    # Even expert-only calibration uses prefixes from the quantized language backbone.
+    required = {"E": "LE", "VE": "VLE"}.get(modules, modules)
+    paths = list(artifact_paths(required, bits, directory, kv_directory))
     missing = [str(p) for p in paths if not p.exists()]
     if missing:
         raise FileNotFoundError(f"calibration incomplete: {missing}")
     packed, reports = {}, []
+    language, experts = [], []
     for path in paths:
         artifact = torch.load(path, map_location="cpu", mmap=True, weights_only=True)
         report = artifact["report"]
@@ -87,6 +95,12 @@ def build(modules, bits, out, directory=ARTIFACTS, kv_directory=runtime.KV_ARTIF
             calls = root_batches(index, OBSERVATIONS)
             check_root_projection(index, artifact, bits)
         check_block(report, OBSERVATIONS, calls, path)
+        if module == "L" and "E" in modules:
+            language.append(artifact["packed"])
+            if "L" not in modules:
+                continue
+        if module == "E":
+            experts.append((report, path))
         for relative, entry in artifact["packed"].items():
             name = layer_name(report, relative)
             if name in packed:
@@ -99,6 +113,9 @@ def build(modules, bits, out, directory=ARTIFACTS, kv_directory=runtime.KV_ARTIF
                            views_per_observation=report["views_per_observation"])
         reports.append(summary)
         del artifact
+
+    for (report, path), source_digest in zip(experts, language_digests(language), strict=True):
+        check_expert_source(report, source_digest, path)
 
     payload = {}
     source = runtime.CHECKPOINT / "model.safetensors"
@@ -148,14 +165,14 @@ def build(modules, bits, out, directory=ARTIFACTS, kv_directory=runtime.KV_ARTIF
             fused_meta = {**meta, "format": runtime.FUSED_FORMAT, "backend": runtime.FUSED}
             fused_stage = stage.with_name(sm89_out.name)
             fused_total = _write_bundle(fused_stage, fused_meta, payload, norm, tokenizer)
-            # Only roll back entries created by this build, including nested asset directories.
-            owned = {p.relative_to(stage): p.lstat() for p in (stage, *stage.rglob("*"))}
-            _rename_noreplace(stage, out)
-            try:
-                _rename_noreplace(fused_stage, sm89_out)
-            except BaseException:
-                _remove_bundle(out, owned)
-                raise
+            with ExitStack() as handles:
+                owned = _bundle_ownership(stage, handles)
+                _rename_noreplace(stage, out)
+                try:
+                    _rename_noreplace(fused_stage, sm89_out)
+                except BaseException as error:
+                    _remove_bundle(out, owned, error)
+                    raise
     _print_bundle(out, meta, total)
     if sm89_out is not None:
         _print_bundle(sm89_out, fused_meta, fused_total)
@@ -178,25 +195,76 @@ def _write_bundle(out, meta, payload, norm, tokenizer):
 
 def _rename_noreplace(source, destination):
     # Linux renameat2(AT_FDCWD, ..., RENAME_NOREPLACE) also protects empty destinations.
-    renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+    hint = "Use --out on a Linux filesystem with renameat2(RENAME_NOREPLACE) support, e.g. local ext4."
+    renameat2 = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if renameat2 is None:
+        raise OSError(errno.ENOSYS, hint, destination)
     renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
     renameat2.restype = ctypes.c_int
     if renameat2(-100, os.fsencode(source), -100, os.fsencode(destination), 1) != 0:
         error = ctypes.get_errno()
+        if error in (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOSYS):
+            raise OSError(error, f"{os.strerror(error)}. {hint}", destination)
         raise OSError(error, os.strerror(error), destination)
 
 
-def _remove_bundle(path, owned):
-    for relative, original in reversed(owned.items()):
-        entry = path / relative
-        try:
-            if os.path.samestat(original, entry.lstat()):
-                if stat.S_ISDIR(original.st_mode):
+def _file_digest(path):
+    # An in-place rewrite can preserve the inode, size and timestamps.
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").digest()
+
+
+def _bundle_ownership(stage, handles):
+    # Pin the inodes until rollback finishes: unlink and recreate can reuse an inode number.
+    owned = {}
+    for entry in (stage, *stage.rglob("*")):
+        fd = os.open(entry, os.O_PATH | os.O_NOFOLLOW)
+        handles.callback(os.close, fd)
+        info = os.fstat(fd)
+        digest = _file_digest(entry) if stat.S_ISREG(info.st_mode) else None
+        owned[entry.relative_to(stage)] = info, digest
+    return owned
+
+
+def _remove_bundle(path, owned, error):
+    # Detach first. Checking and unlinking a public path separately can delete a replacement.
+    # This directory must survive cleanup if another writer wins the restore race.
+    try:
+        private = pathlib.Path(tempfile.mkdtemp(dir=path.parent, prefix=".interquant-rollback-"))
+    except OSError as exc:
+        error.add_note(f"Could not roll back {path}: {exc}")
+        return
+    detached = private / path.name
+    try:
+        path.rename(detached)
+        matched = {}
+        for relative in sorted(owned, key=lambda p: len(p.parts)):
+            if relative.parts and relative.parent not in matched:
+                continue
+            entry = detached / relative
+            info, digest = owned[relative]
+            try:
+                if os.path.samestat(info, entry.lstat()) and (digest is None or digest == _file_digest(entry)):
+                    matched[relative] = entry
+            except FileNotFoundError:
+                continue
+        for relative, entry in reversed(matched.items()):
+            if stat.S_ISDIR(owned[relative][0].st_mode):
+                try:
                     entry.rmdir()
-                else:
-                    entry.unlink()
-        except OSError:
-            continue  # A concurrent change must not mask the publication failure.
+                except OSError as exc:
+                    if exc.errno != errno.ENOTEMPTY:
+                        raise
+            else:
+                entry.unlink()
+    except OSError as exc:
+        error.add_note(f"Incomplete rollback of {path}: {exc}")
+    try:
+        if os.path.lexists(detached):
+            _rename_noreplace(detached, path)
+        private.rmdir()
+    except OSError as exc:
+        error.add_note(f"Rollback preserved remaining files in {private}: {exc}")
 
 
 def _print_bundle(out, meta, total):

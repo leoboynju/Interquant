@@ -13,8 +13,10 @@ from interquant import runtime
 from interquant.calibration.recipe import (
     RELEASE_VISION,
     check_block,
+    check_expert_source,
     check_recipe,
     check_root_values,
+    language_digests,
     root_batches,
     select_blocks,
 )
@@ -296,6 +298,20 @@ def self_check():
     stage = {"epochs": 2, "updates": 640}
     block = {**vision, "loss": "MSE", "views_per_observation": 1, "calls": 320, "stage1": stage, "stage2": stage}
     check_block(block, 320, 320, "V:0")
+    for skipped in (None, {"epochs": 0, "updates": 0}):
+        trial = {**block, "stage2": skipped}
+        check_block(trial, 320, 320, "V:0", epochs=(2, 0))
+        with np.testing.assert_raises(ValueError):
+            check_block(trial, 320, 320, "V:0")
+    layers = [{"k_proj": {"scale": np.ones(1, dtype=np.float32)}} for _ in range(3)]
+    original = language_digests(layers)
+    layers[1]["k_proj"]["scale"] *= 2
+    changed = language_digests(layers)
+    assert original[1] != changed[1] and original[2] != changed[2]
+    check_expert_source({"language_sha256": original[0]}, changed[0], "E:0")
+    for report in ({}, {"language_sha256": original[2]}):
+        with np.testing.assert_raises(ValueError):
+            check_expert_source(report, changed[2], "E:2")
     for bad in ({"views_per_observation": 2}, {"loss": "NMSE"}, {"vision_calibration": None}):
         with np.testing.assert_raises(ValueError):
             check_block({**block, **bad}, 320, 320, "V:0")

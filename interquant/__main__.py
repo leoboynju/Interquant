@@ -51,6 +51,8 @@ def calibration_arguments(parser):
 def calibrate(args, parser):
     if (args.stage is None) == (args.pipeline_bits is None):
         parser.error("use --bits for the full run, or specify a stage followed by its options")
+    if args.stage in ("vision", "projections") and min(args.epochs1, args.epochs2) < 0:
+        parser.error("--epochs1 and --epochs2 must be non-negative")
     if args.stage in ("vision", "language", "expert"):
         try:
             args.blocks = recipe.select_blocks(args.module, args.blocks, args.shard)

@@ -49,11 +49,19 @@ The released weights and [reference results](../reference/libero.csv) use the th
 
 `python -m interquant calibrate --bits 2` runs `capture`, `capture-root`, `check`, `vision`, `language`, `prefix`, `expert` and `projections` in that order. Use `python -m interquant calibrate --help` to select a stage. For example, after capture, `python -m interquant calibrate language --bits 2 --blocks 0` fits only the first language block.
 
-To resume, repeat the same command. InterQuant checks the replay report and all 18 prefix files before loading a model. It recaptures only observations with missing or incomplete root projections, preserving valid projections. If a saved projection fails validation, use `calibrate projections --bits 2 --linears NAME --force` to replace that projection. Keep the original file timestamps when moving calibration artifacts: each prefix must be at least as recent as the language layers it depends on.
+To resume, repeat the same command. InterQuant checks the replay report and all 18 prefix files before loading a model. It recaptures only observations with missing or incomplete root projections, preserving valid projections. If a saved projection fails validation, use `calibrate projections --bits 2 --linears NAME --force` to replace that projection.
+
+Prefix and expert block `i` record a SHA-256 digest of the packed language weights from block 0 through `i`. Copying the files without preserving timestamps is fine. Keep the matching language blocks even for an expert-only build. If you change language block `i`, move the affected `E_b*` files from `i` onward aside for that bit width, then rerun `python -m interquant calibrate --bits 2` (substitute your bit width). It regenerates missing or stale prefixes and fits the missing expert blocks.
+
+For older calibration directories without these digests, keep a backup, move all expert blocks for that bit width aside, and run the same command. InterQuant refreshes unverified prefixes and replay reports. Previously exported bundles can still be used directly.
+
+`vision` and `projections` accept `--epochs1 0` or `--epochs2 0` to skip a stage in a short run. Resume with the same settings. Export requires two epochs per stage.
 
 For `vision`, `language` and `expert`, `--blocks` selects distinct, zero-based indices in the order given. `--shard RANK/TOTAL` then takes every `TOTAL`-th entry starting at `RANK`. For example, `--blocks 1 3 5 7 --shard 0/2` selects blocks 1 and 5. The rank must start at zero and be less than the number of shards. Each shard must have at least one block.
 
 To build a language-only policy, run `python -m interquant calibrate capture` once, then `python -m interquant calibrate language --bits 2` and `python -m interquant build --modules L --bits 2 --out work/bundles/L_2bit`. Expert calibration always uses both prefixes, even for an expert-only export.
+
+`build` publishes directories with Linux `renameat2(RENAME_NOREPLACE)` to protect existing outputs. If the destination filesystem lacks support, choose a new `--out` path on a supported local filesystem such as ext4. Wait for both bundles before writing to either directory. If the second publication fails, rollback preserves files added, replaced or edited in the first directory. If another process takes the original path during recovery, the error reports where to find the preserved files.
 
 ## 4-bit calibration
 

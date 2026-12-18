@@ -243,7 +243,7 @@ class BlockQuantizer:
 
     def stage1(self, epochs, lr_alpha=1e-2, lr_trans=5e-3, lr_a2=5e-3, lr_a1=1e-2):
         if epochs == 0:
-            return None
+            return {"epochs": 0, "updates": 0}
         groups = self._groups([
             (lambda n: "quantizer.alpha" in n, lr_alpha),
             (lambda n: "Trans.linear" in n, lr_trans),
@@ -272,7 +272,7 @@ class BlockQuantizer:
 
     def stage2(self, epochs, lw=2e-5, lt=2e-4, la=2e-3):
         if epochs == 0:
-            return None
+            return {"epochs": 0, "updates": 0}
         groups = self._groups([
             (lambda n: n.endswith(".scale"), lw / 5),
             (lambda n: "Trans.linear" in n, lt),

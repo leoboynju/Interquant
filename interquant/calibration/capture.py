@@ -310,10 +310,7 @@ def replay_check_complete(blocks, nobs):
         result = json.loads(path.read_text())
         if not isinstance(result, dict):
             return False
-        if "_capture_manifest_sha256" in result:
-            if result["_capture_manifest_sha256"] != hashlib.sha256(manifest.read_bytes()).hexdigest():
-                return False
-        elif path.stat().st_mtime_ns < manifest.stat().st_mtime_ns:
+        if result.get("_capture_manifest_sha256") != hashlib.sha256(manifest.read_bytes()).hexdigest():
             return False
         for block in blocks:
             tag = block.split(":", 1)[0]

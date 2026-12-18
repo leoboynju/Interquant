@@ -1,6 +1,7 @@
 """InterQuant language calibration, prefix capture and dual-prefix expert calibration."""
 
 import copy
+import hashlib
 import json
 import pickle
 import time
@@ -19,7 +20,13 @@ from interquant.calibration.blocks import (
     log,
     replay_kw,
 )
-from interquant.calibration.recipe import LOSSES, PROTOCOL, check_block
+from interquant.calibration.recipe import (
+    LOSSES,
+    PROTOCOL,
+    check_block,
+    check_expert_source,
+    language_digests,
+)
 
 
 def relative_mse(value, target, mask=None):
@@ -140,24 +147,28 @@ def run(args):
         raise ValueError("Observation count differs from FP capture")
     args.out.mkdir(parents=True, exist_ok=True)
     pending = []
-    sources = language_sources(args.out, args.bits) if module == "E" else None
+    if module == "E":
+        sources = language_digests(language_layers(args.out, args.bits, args.obs))
     for layer in args.blocks:
         path = args.out / f"{module}_b{layer:02d}_{args.bits:g}bit.pt"
         if path.exists():
-            load_block(path, module, layer, args.bits, args.obs)
-            if module == "E" and path.stat().st_mtime_ns < sources[layer]:
-                raise ValueError(f"{path} predates its language weights; use a fresh calibration directory")
+            report = load_block(path, module, layer, args.bits, args.obs)["report"]
+            if module == "E":
+                check_expert_source(report, sources[layer], path)
             log("skip-existing-kv", module=module, block=layer, bits=args.bits)
             continue
-        if module == "E" and not prefix_complete(args.out, layer, args.bits, args.obs, sources[layer]):
-            raise ValueError(f"missing or stale prefix for expert block {layer}; run calibrate prefix first")
-        pending.append((layer, path))
+        captured = None
+        if module == "E":
+            captured = load_prefix(args.out, layer, args.bits, args.obs, sources[layer])
+            if captured is None:
+                raise ValueError(f"missing or stale prefix for expert block {layer}; run calibrate prefix first")
+        pending.append((layer, path, captured))
     if not pending:
         return
     policy = runtime.load_policy(device="cpu" if module == "L" else "cuda")
     model = policy._model
     fc.set_eager(model, module)
-    for layer, path in pending:
+    for layer, path, captured in pending:
         block = model.get_submodule(f"{fc.SCOPES[module][0]}{layer}")
         prepared = time.monotonic()
         calls, teachers = fc.block_calls(module, layer, args.obs, model)
@@ -167,10 +178,6 @@ def run(args):
             block.cpu()
             torch.cuda.empty_cache()
         else:
-            captured = torch.load(args.out / f"prefix_{args.bits:g}bit" / f"L_b{layer:02d}.pt",
-                                  map_location="cpu", weights_only=True)
-            assert captured["protocol"] == PROTOCOL and captured["bits"] == args.bits
-            assert len(captured["kv"]) == captured["observations"] == args.obs
             for i, call in enumerate(calls):
                 call["quant_cache"] = captured["kv"][i // runtime.DENOISE_STEPS]
         work = copy.deepcopy(block).float().cuda()
@@ -195,32 +202,30 @@ def run(args):
                   "exclude_padding": True if module == "L" else None,
                   "before": before, "search": search,
                   "timing_s": {"prepare": start-prepared, "stage1": t1-start, "search": t2-t1}}
+        if module == "E":
+            report["language_sha256"] = captured["language_sha256"]
         finish_stage2(quantizer, path, report)
         del quantizer, work, calls, teachers, stats
         torch.cuda.empty_cache()
 
 
-def language_sources(directory, bits):
-    # Prefix i depends on every language layer through i.
-    latest = 0
-    sources = []
-    for layer in range(runtime.SCOPES["L"][1]):
-        path = directory / f"L_b{layer:02d}_{bits:g}bit.pt"
-        latest = max(latest, path.stat().st_mtime_ns)
-        sources.append(latest)
-    return sources
+def language_layers(directory, bits, observations):
+    return [load_block(directory / f"L_b{i:02d}_{bits:g}bit.pt", "L", i, bits, observations)["packed"]
+            for i in range(runtime.SCOPES["L"][1])]
 
 
-def missing_prefixes(directory, bits, observations):
-    return [i for i, source in enumerate(language_sources(directory, bits))
-            if not prefix_complete(directory, i, bits, observations, source)]
+def missing_prefixes(directory, bits, observations, sources=None):
+    if sources is None:
+        sources = language_digests(language_layers(directory, bits, observations))
+    return [i for i, source in enumerate(sources)
+            if load_prefix(directory, i, bits, observations, source) is None]
 
 
 def capture_prefix(args):
     fc.vision_info(args.obs)
-    layers = [load_block(args.out / f"L_b{i:02d}_{args.bits:g}bit.pt", "L", i, args.bits, args.obs)["packed"]
-              for i in range(runtime.SCOPES["L"][1])]
-    needed = missing_prefixes(args.out, args.bits, args.obs)
+    layers = language_layers(args.out, args.bits, args.obs)
+    sources = language_digests(layers)
+    needed = missing_prefixes(args.out, args.bits, args.obs, sources)
     if not needed:
         log("skip-existing-prefix", bits=args.bits, observations=args.obs)
         return
@@ -259,22 +264,32 @@ def capture_prefix(args):
     dest.mkdir(parents=True, exist_ok=True)
     for i, kv in caches.items():
         fc.save_capture({"protocol": PROTOCOL, "observations": args.obs, "bits": args.bits,
-                         "block_index": i, "kv": kv}, dest / f"L_b{i:02d}.pt")
+                         "block_index": i, "language_sha256": sources[i],
+                         "kv_sha256": kv_digest(kv), "kv": kv}, dest / f"L_b{i:02d}.pt")
     log("kv-prefix-capture-done", observations=args.obs, bits=args.bits)
 
 
-def prefix_complete(directory, layer, bits, observations, source_time):
+def kv_digest(kv):
+    digest = hashlib.sha256()
+    for pair in kv:
+        for tensor in pair:
+            digest.update(tensor.contiguous().view(torch.uint8).numpy())
+    return digest.hexdigest()
+
+
+def load_prefix(directory, layer, bits, observations, source):
     prefix_path = directory / f"prefix_{bits:g}bit" / f"L_b{layer:02d}.pt"
     try:
-        if prefix_path.stat().st_mtime_ns < source_time:
-            return False
         artifact = torch.load(prefix_path, map_location="cpu", weights_only=True, mmap=True)
         # π₀.₅ LIBERO caches one KV head for 3 × 256 image tokens and 200 text positions.
-        return (isinstance(artifact, dict) and artifact.get("block_index", layer) == layer
-                and artifact["protocol"] == PROTOCOL and artifact["bits"] == bits
-                and len(artifact["kv"]) == artifact["observations"] == observations
+        if (isinstance(artifact, dict) and artifact.get("language_sha256") == source
+                and artifact["block_index"] == layer and artifact["protocol"] == PROTOCOL
+                and artifact["bits"] == bits and len(artifact["kv"]) == artifact["observations"] == observations
                 and all(isinstance(pair, (tuple, list)) and len(pair) == 2
                         and all(torch.is_tensor(t) and t.shape == (1, 1, 968, 256) and t.dtype == torch.bfloat16
-                                for t in pair) for pair in artifact["kv"]))
+                                for t in pair) for pair in artifact["kv"])
+                and artifact["kv_sha256"] == kv_digest(artifact["kv"])):
+            return artifact
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, EOFError, IndexError, pickle.UnpicklingError):
-        return False
+        pass
+    return None
