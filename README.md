@@ -10,25 +10,17 @@ InterQuant quantizes the vision encoder, language backbone and action expert of 
 
 ## Hugging Face weights
 
-The first row shows [OpenPI’s official LIBERO success rates](https://github.com/Physical-Intelligence/openpi/blob/215abfb217dbac7d5f1273282331b9b1866c0479/examples/libero/README.md#results) for the unquantized π₀.₅ 30k checkpoint. We evaluated each InterQuant release over 2,000 episodes (500 per suite) using [compiled packed-fused inference](docs/EVALUATION.md#packed-fused-inference).
+The first row is an [external reference from OpenPI](https://github.com/Physical-Intelligence/openpi/blob/215abfb217dbac7d5f1273282331b9b1866c0479/examples/libero/README.md#results). We evaluated the four InterQuant releases separately in PyTorch on an RTX 4090 series GPU, using [compiled packed-fused inference](docs/EVALUATION.md#packed-fused-inference) over 2,000 episodes per release (500 per suite).
 
 | π₀.₅ LIBERO | Spatial | Object | Goal | Long | Avg | Model files | Download |
 | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
-| OpenPI 30k | 98.8% | 98.2% | 98.0% | 92.4% | 96.85% | [GCS files](https://storage.googleapis.com/storage/v1/b/openpi-assets/o?prefix=checkpoints%2Fpi05_libero%2F&fields=items(name,size,mediaLink)) | [gcloud](#openpi-checkpoint) |
+| OpenPI 30k (officially reported) | 98.8% | 98.2% | 98.0% | 92.4% | 96.85% | [GCS files](https://storage.googleapis.com/storage/v1/b/openpi-assets/o?prefix=checkpoints%2Fpi05_libero%2F&fields=items(name,size,mediaLink)) | [gcloud](#openpi-checkpoint) |
 | 2-bit | 98.2% | 97.4% | 95.2% | 90.6% | 95.35% | [Hugging Face](https://huggingface.co/leoboy20/InterQuant-Pi05-LIBERO-2bit-Packed-Fused/tree/main) | [model.safetensors](https://huggingface.co/leoboy20/InterQuant-Pi05-LIBERO-2bit-Packed-Fused/resolve/main/model.safetensors?download=true) |
 | 2.5-bit | 98.6% | 99.6% | 96.4% | 92.8% | 96.85% | [Hugging Face](https://huggingface.co/leoboy20/InterQuant-Pi05-LIBERO-2.5bit-Packed-Fused/tree/main) | [model.safetensors](https://huggingface.co/leoboy20/InterQuant-Pi05-LIBERO-2.5bit-Packed-Fused/resolve/main/model.safetensors?download=true) |
 | 3-bit | 99.4% | 99.2% | 98.0% | 94.0% | 97.65% | [Hugging Face](https://huggingface.co/leoboy20/InterQuant-Pi05-LIBERO-3bit-Packed-Fused/tree/main) | [model.safetensors](https://huggingface.co/leoboy20/InterQuant-Pi05-LIBERO-3bit-Packed-Fused/resolve/main/model.safetensors?download=true) |
 | 4-bit | 98.2% | 98.2% | 98.4% | 93.2% | 97.00% | [Hugging Face](https://huggingface.co/leoboy20/InterQuant-Pi05-LIBERO-4bit-Packed-Fused/tree/main) | [model.safetensors](https://huggingface.co/leoboy20/InterQuant-Pi05-LIBERO-4bit-Packed-Fused/resolve/main/model.safetensors?download=true) |
 
 **For InterQuant inference, download the full bundle** with `hf download` below. The loader needs `bundle.json`, the tokenizer and normalization statistics alongside `model.safetensors`.
-
-### OpenPI checkpoint
-
-OpenPI distributes the original π₀.₅ LIBERO checkpoint as a JAX directory on Google Cloud Storage. For calibration, follow the [download and conversion instructions](docs/INSTALL.md#prepare-the-original-policy). To download the checkpoint alone:
-
-```bash
-gcloud storage cp --recursive gs://openpi-assets/checkpoints/pi05_libero/ .
-```
 
 ## Run a released policy
 
@@ -74,14 +66,41 @@ Use a fresh output directory for each run. Each suite writes `trials.jsonl` and 
 
 ## Train and export a 2-bit quantized policy
 
-For a new calibration run, [convert the OpenPI checkpoint](docs/INSTALL.md#prepare-the-original-policy) and [prepare LIBERO demonstrations](docs/INSTALL.md#prepare-the-calibration-data). `PI05_MODEL_ROOT` defaults to `work/`. To use another disk, set it before sourcing `env.sh`.
+Complete the [environment setup](docs/INSTALL.md) first. `PI05_MODEL_ROOT` defaults to `work/` in the repository. To use another disk, set it before sourcing `env.sh`.
+
+### OpenPI checkpoint
+
+**Convert the original π₀.₅ LIBERO checkpoint from JAX/Orbax to PyTorch BF16 before calibration.** Skip this step for inference with a released InterQuant bundle. With the virtual environment active and `env.sh` sourced, run the following once in a fresh model directory using the Google Cloud CLI and curl:
+
+```bash
+JAX_DIR="$PI05_MODEL_ROOT/jax/pi05_libero"
+mkdir -p "$JAX_DIR"
+gcloud storage rsync --recursive gs://openpi-assets/checkpoints/pi05_libero/ "$JAX_DIR"
+```
+
+If you already downloaded the checkpoint, set `JAX_DIR` to the absolute path of the `pi05_libero` directory containing `params/` and `assets/`. Run the [OpenPI converter](https://github.com/Physical-Intelligence/openpi/blob/215abfb217dbac7d5f1273282331b9b1866c0479/examples/convert_jax_model_to_pytorch.py), copy the LIBERO normalization statistics and download the tokenizer:
+
+```bash
+(
+  set -eu
+  python "$OPENPI_SRC/examples/convert_jax_model_to_pytorch.py" \
+    --checkpoint-dir "$JAX_DIR" --config-name pi05_libero --precision bfloat16 \
+    --output-path "$PI05_MODEL_ROOT/original"
+  STATS=assets/physical-intelligence/libero/norm_stats.json
+  install -Dm644 "$JAX_DIR/$STATS" "$PI05_MODEL_ROOT/original/$STATS"
+  mkdir -p "$OPENPI_DATA_HOME/big_vision"
+  curl -fL https://storage.googleapis.com/big_vision/paligemma_tokenizer.model \
+    -o "$OPENPI_DATA_HOME/big_vision/paligemma_tokenizer.model"
+)
+```
+
+### Calibrate and export
+
+Calibration loads `$PI05_MODEL_ROOT/original/model.safetensors`. [Prepare the LIBERO demonstrations](docs/INSTALL.md#prepare-the-calibration-data) before running the commands below.
 
 InterQuant uses LiftQuant's weight representation and two-stage optimizer. The vision encoder (V) reconstructs block outputs with MSE. The language backbone (L) matches hidden states, keys and values on valid tokens with equal weights on the three normalized errors. The action expert (E) averages the two normalized block-output errors under the original and quantized language prefixes. Keys and values remain in floating point.
 
 ```bash
-source .venv/bin/activate
-source env.sh
-
 BITS=2
 BUNDLE="$PI05_MODEL_ROOT/bundles/VLE_${BITS}bit"
 python -m interquant calibrate --bits "$BITS"

@@ -4,12 +4,14 @@ Build: python -m interquant build --modules VLE --bits 2 --out work/bundles/VLE_
 The directory includes unquantized tensors, packed layers, config, norm and tokenizer.
 """
 
+import ctypes
 import dataclasses
 import json
 import math
 import os
 import pathlib
 import shutil
+import stat
 import tempfile
 import threading
 import time
@@ -26,6 +28,8 @@ from interquant.calibration.recipe import (
     RELEASE_VISION,
     check_block,
     check_recipe,
+    check_root_values,
+    root_batches,
 )
 
 ARTIFACTS = runtime.ARTIFACTS
@@ -59,7 +63,7 @@ def build(modules, bits, out, directory=ARTIFACTS, kv_directory=runtime.KV_ARTIF
     out = pathlib.Path(out)
     sm89_out = out.with_name(out.name + "-sm89") if modules == "VLE" else None
     for destination in (out, sm89_out):
-        if destination is not None and destination.exists():
+        if destination is not None and os.path.lexists(destination):
             raise FileExistsError(destination)
     paths = list(artifact_paths(modules, bits, directory, kv_directory))
     missing = [str(p) for p in paths if not p.exists()]
@@ -80,9 +84,8 @@ def build(modules, bits, out, directory=ARTIFACTS, kv_directory=runtime.KV_ARTIF
             raise ValueError(f"expected the full calibration set: {path}")
         calls = OBSERVATIONS * runtime.DENOISE_STEPS if module in "ER" else OBSERVATIONS
         if module == "R":
-            # Root projections group 256 rows per update, with one row per action or per timestep.
-            rows = calls * (runtime.ACTION_HORIZON if index in ("action_in_proj", "action_out_proj") else 1)
-            calls = math.ceil(rows / runtime.ROOT_BATCH_ROWS)
+            calls = root_batches(index, OBSERVATIONS)
+            check_root_projection(index, artifact, bits)
         check_block(report, OBSERVATIONS, calls, path)
         for relative, entry in artifact["packed"].items():
             name = layer_name(report, relative)
@@ -132,19 +135,36 @@ def build(modules, bits, out, directory=ARTIFACTS, kv_directory=runtime.KV_ARTIF
     tokenizer = pathlib.Path(os.environ["OPENPI_DATA_HOME"]) / "big_vision/paligemma_tokenizer.model"
     meta["original_deployment_bytes"] = (source.stat().st_size + norm.stat().st_size + tokenizer.stat().st_size
                                          + sum(p.stat().st_size for p in runtime.CHECKPOINT.glob("*.json")))
-    _write_bundle(out, meta, payload, norm, tokenizer)
-    if sm89_out is not None:
-        from .inference.sm89 import repack_weights
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
+        stage = pathlib.Path(tmp) / out.name
+        total = _write_bundle(stage, meta, payload, norm, tokenizer)
+        if sm89_out is None:
+            _rename_noreplace(stage, out)
+        else:
+            from .inference.sm89 import repack_weights
 
-        repack_weights(payload, geometry)
-        meta.update(format=runtime.FUSED_FORMAT, backend=runtime.FUSED)
-        _write_bundle(sm89_out, meta, payload, norm, tokenizer)
+            repack_weights(payload, geometry)
+            fused_meta = {**meta, "format": runtime.FUSED_FORMAT, "backend": runtime.FUSED}
+            fused_stage = stage.with_name(sm89_out.name)
+            fused_total = _write_bundle(fused_stage, fused_meta, payload, norm, tokenizer)
+            # Only roll back entries created by this build, including nested asset directories.
+            owned = {p.relative_to(stage): p.lstat() for p in (stage, *stage.rglob("*"))}
+            _rename_noreplace(stage, out)
+            try:
+                _rename_noreplace(fused_stage, sm89_out)
+            except BaseException:
+                _remove_bundle(out, owned)
+                raise
+    _print_bundle(out, meta, total)
+    if sm89_out is not None:
+        _print_bundle(sm89_out, fused_meta, fused_total)
     return out
 
 
 def _write_bundle(out, meta, payload, norm, tokenizer):
     calibration_recipe(meta)
-    out.mkdir(parents=True, exist_ok=False)
+    out.mkdir()
     save_file(payload, str(out / "model.safetensors"))
     norm_out = out / "assets" / runtime.ASSET_ID / "norm_stats.json"
     norm_out.parent.mkdir(parents=True)
@@ -153,7 +173,33 @@ def _write_bundle(out, meta, payload, norm, tokenizer):
     tokenizer_out.parent.mkdir(parents=True)
     shutil.copy2(tokenizer, tokenizer_out)
     (out / "bundle.json").write_text(json.dumps(meta, indent=1))
-    total = sum(p.stat().st_size for p in out.rglob("*") if p.is_file())
+    return sum(p.stat().st_size for p in out.rglob("*") if p.is_file())
+
+
+def _rename_noreplace(source, destination):
+    # Linux renameat2(AT_FDCWD, ..., RENAME_NOREPLACE) also protects empty destinations.
+    renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+    renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    renameat2.restype = ctypes.c_int
+    if renameat2(-100, os.fsencode(source), -100, os.fsencode(destination), 1) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), destination)
+
+
+def _remove_bundle(path, owned):
+    for relative, original in reversed(owned.items()):
+        entry = path / relative
+        try:
+            if os.path.samestat(original, entry.lstat()):
+                if stat.S_ISDIR(original.st_mode):
+                    entry.rmdir()
+                else:
+                    entry.unlink()
+        except OSError:
+            continue  # A concurrent change must not mask the publication failure.
+
+
+def _print_bundle(out, meta, total):
     print(json.dumps({"bundle": str(out), "modules": meta["modules"], "bits": meta["bits"], "format": meta["format"],
                       "quantized_layers": len(meta["quantized"]), "deployment_bytes": total,
                       "original_deployment_bytes": meta["original_deployment_bytes"],
@@ -189,22 +235,34 @@ def calibration_recipe(meta):
     return recipe
 
 
-def _check_fused_entry(name, entry, target, bits, *, prepacked):
-    # SM89 kernels index these buffers using the fixed LiftQuant transform geometry.
-    n, k = target.weight.shape
+def check_root_projection(name, artifact, bits):
+    key = f"{name}.linear"
+    if set(artifact["packed"]) != {key}:
+        raise ValueError(f"expected exactly one root projection: {key}")
+    weight = artifact["weights"][key]
+    with safe_open(runtime.CHECKPOINT / "model.safetensors", framework="pt", device="cpu") as checkpoint:
+        shape = checkpoint.get_slice(f"{name}.weight").get_shape()
+    entry = artifact["packed"][key]
+    check_projection(name, entry, weight, True, bits, prepacked=False)
+    check_root_values(name, shape, weight, entry)
+
+
+def check_projection(name, entry, weight, has_bias, bits, *, prepacked):
+    """Check the LiftQuant buffer layout before resuming training or running SM89 kernels."""
+    n, k = weight.shape
     d2 = 128 if k > 10000 else 64
     d1 = math.ceil(k / d2)
     d3 = int(d2 * bits)
     lifted_k = d1 * d3
     root2 = 16 if bits == 4 else int(bits * 8)
-    if (entry["orig_dtype"] != str(target.weight.dtype) or entry["orig_ic"] != k
+    if (entry["shape"] != [n, k] or entry["orig_dtype"] != str(weight.dtype) or entry["orig_ic"] != k
             or (entry["transdim1"], entry["transdim2"], entry["expic"], entry["root2"])
             != (d1, d2, d1 * d2, root2)
             or any(type(value) is not int for value in entry["shape"])
             or any(type(entry[key]) is not int for key in ("transdim1", "transdim2", "expic", "orig_ic", "root2"))):
         raise ValueError(f"invalid SM89 projection geometry: {name}")
 
-    repacked = prepacked and target.weight.dtype == torch.bfloat16
+    repacked = prepacked and weight.dtype == torch.bfloat16
     transform_dtype = torch.float16 if repacked else torch.float32
     if repacked:
         pair = name.startswith((runtime.V_PREFIX, runtime.L_PREFIX)) and n != 256
@@ -221,7 +279,7 @@ def _check_fused_entry(name, entry, target, bits, *, prepacked):
         if tensor.shape != shape or tensor.dtype != dtype or not tensor.is_contiguous():
             raise ValueError(f"invalid SM89 tensor layout: {name}.{field}; expected {shape} {dtype}")
     bias = entry["bias"]
-    if (bias is None) != (target.bias is None) or (bias is not None and bias.shape != (n,)):
+    if (bias is not None) != has_bias or (bias is not None and bias.shape != (n,)):
         raise ValueError(f"invalid SM89 projection bias: {name}")
 
 
@@ -278,10 +336,10 @@ def _load_policy(path, device, packed, fused):
     cfg = dataclasses.replace(cfg, model=model_config)
     with init_empty_weights():
         model = PI0Pytorch(cfg.model)
-    if prepacked:
+    blob = load_file(str(path / "model.safetensors"), device="cpu")
+    if prepacked or "paligemma_with_expert.gemma_expert.lm_head.weight" not in blob:
         model.paligemma_with_expert.gemma_expert.lm_head = None
     dtypes = {name: value.dtype for name, value in model.state_dict().items()}
-    blob = load_file(str(path / "model.safetensors"), device="cpu")
     state = {key: value.to(dtypes[key]) for key, value in blob.items() if not key.startswith("quant.")}
     for name, geometry in meta["quantized"].items():
         target = model.get_submodule(name)
@@ -292,7 +350,7 @@ def _load_policy(path, device, packed, fused):
         if packed or fused:
             entry["bias"] = state.pop(f"{name}.bias", None)
             if fused:
-                _check_fused_entry(name, entry, target, meta["bits"], prepacked=prepacked)
+                check_projection(name, entry, target.weight, target.bias is not None, meta["bits"], prepacked=prepacked)
                 entry["prepacked"] = prepacked
                 layer = fused_linear(name, entry)
             else:

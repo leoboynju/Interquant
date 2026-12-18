@@ -2,6 +2,7 @@
 
 import io
 import json
+import math
 import os
 import pathlib
 import zlib
@@ -20,6 +21,40 @@ LOSSES = {
     "E": "0.5*(NMSE(E(FP-prefix))+NMSE(E(quant-prefix)))",
 }
 OBSERVATIONS = 40 * EPISODES_PER_TASK * FRAMES_PER_EPISODE
+
+
+def root_rows(name):
+    return runtime.ACTION_HORIZON if name in ("action_in_proj", "action_out_proj") else 1
+
+
+def root_batches(name, nobs):
+    return math.ceil(nobs * runtime.DENOISE_STEPS * root_rows(name) / runtime.ROOT_BATCH_ROWS)
+
+
+def check_root_values(name, shape, weight, entry):
+    """Validate CPU calibration arrays against the source checkpoint before reuse or export."""
+    if list(weight.shape) != shape or np.asarray(weight).dtype != np.float32:
+        raise ValueError(f"expected {name} weight of shape {shape} in float32")
+    arrays = (weight, entry["bias"], *(entry[k] for k in runtime.PACKED_FIELDS if k != "packed"))
+    if any(not np.isfinite(np.asarray(array)).all() for array in arrays):
+        raise ValueError(f"non-finite root projection: {name}")
+
+
+def select_blocks(module, blocks, shard):
+    count = runtime.SCOPES[module][1]
+    if blocks is None:
+        blocks = list(range(count))
+    if len(set(blocks)) != len(blocks) or any(i < 0 or i >= count for i in blocks):
+        raise ValueError(f"--blocks for {module} must be distinct indices in 0..{count - 1}")
+    if shard is None:
+        return blocks
+    try:
+        rank, total = map(int, shard.split("/"))
+    except ValueError:
+        raise ValueError("expected --shard RANK/TOTAL") from None
+    if not 0 <= rank < total <= len(blocks):
+        raise ValueError(f"--shard requires 0 <= RANK < TOTAL <= {len(blocks)} selected blocks")
+    return blocks[rank::total]
 
 
 def check_recipe(recipe):
@@ -43,7 +78,7 @@ def check_recipe(recipe):
         raise ValueError("vision calibration does not match the InterQuant release")
 
 
-def check_block(report, observations, calls, path):
+def check_block(report, observations, calls, path, *, epochs=(2, 2)):
     module = report["modules"]
     if module == "V" and (report.get("vision_calibration") != RELEASE_VISION
                           or report.get("views_per_observation") != 1 or report.get("loss") != "MSE"):
@@ -52,8 +87,9 @@ def check_block(report, observations, calls, path):
         raise ValueError(f"expected the InterQuant {module} objective: {path}")
     if report["observations"] != observations or report["calls"] != calls:
         raise ValueError(f"wrong calibration sample count: {path}")
-    if any(report[s]["epochs"] != 2 or report[s]["updates"] != 2 * calls for s in ("stage1", "stage2")):
-        raise ValueError(f"wrong correction budget: {path}")
+    for stage, count in zip(("stage1", "stage2"), epochs, strict=True):
+        if report[stage]["epochs"] != count or report[stage]["updates"] != count * calls:
+            raise ValueError(f"wrong correction budget: {path}")
 
 
 def pick_episodes():

@@ -28,5 +28,5 @@ def repack_weights(blob, geometry):
         layer = fused_linear(name, entry)
         for field in ('packed', 'trans_left', 'trans_right', 'a2'):
             converted[key + field] = getattr(layer, field)
-    del blob['paligemma_with_expert.gemma_expert.lm_head.weight']
+    blob.pop('paligemma_with_expert.gemma_expert.lm_head.weight', None)
     blob.update(converted)

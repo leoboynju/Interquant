@@ -5,9 +5,12 @@ Replay reconstructs each expert's FP prefix from the corresponding language laye
 """
 
 import copy
+import hashlib
 import json
 import os
 import pathlib
+import pickle
+import tempfile
 import time
 
 import numpy as np
@@ -23,7 +26,12 @@ from interquant.calibration.blocks import (
     log,
     replay_kw,
 )
-from interquant.calibration.recipe import RELEASE_VISION, check_block
+from interquant.calibration.recipe import (
+    RELEASE_VISION,
+    check_block,
+    root_batches,
+    root_rows,
+)
 
 torch.set_num_threads(int(os.environ.get("TORCH_THREADS", "8")))
 
@@ -34,6 +42,14 @@ SCOPES = runtime.SCOPES
 
 def odir(j):
     return CAP / f"o{j:03d}"
+
+
+def save_capture(data, path):
+    # Preserve the last usable capture if serialization fails or runs out of space.
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        staged = pathlib.Path(tmp) / path.name
+        torch.save(data, staged)
+        staged.replace(path)
 
 
 def set_eager(model, tag):
@@ -259,6 +275,10 @@ def block_calls(tag, block_idx, nobs, model):
 @torch.no_grad()
 def cmd_check(args):
     """Measure replay error against the captured block outputs."""
+    vision_info(args.obs)
+    if replay_check_complete(args.blocks, args.obs):
+        log("skip-existing-check", blocks=args.blocks, observations=args.obs)
+        return
     policy = runtime.load_policy()
     model = policy._model
     out = {}
@@ -278,8 +298,36 @@ def cmd_check(args):
         log("check", block=spec, **out[spec])
         del work, calls, teachers
         torch.cuda.empty_cache()
+    out["_capture_manifest_sha256"] = hashlib.sha256((CAP / "manifest.json").read_bytes()).hexdigest()
     (CAP / "replay_check.json").write_text(json.dumps(out, indent=1))
     del policy, model
+
+
+def replay_check_complete(blocks, nobs):
+    try:
+        path = CAP / "replay_check.json"
+        manifest = CAP / "manifest.json"
+        result = json.loads(path.read_text())
+        if not isinstance(result, dict):
+            return False
+        if "_capture_manifest_sha256" in result:
+            if result["_capture_manifest_sha256"] != hashlib.sha256(manifest.read_bytes()).hexdigest():
+                return False
+        elif path.stat().st_mtime_ns < manifest.stat().st_mtime_ns:
+            return False
+        for block in blocks:
+            tag = block.split(":", 1)[0]
+            calls = nobs * runtime.DENOISE_STEPS if tag == "E" else nobs
+            item = result[block]
+            errors = item["replay_rel_err"]
+            if (item["calls"] != calls or not isinstance(errors, list) or len(errors) != min(4, calls)
+                    or any(type(error) not in (int, float) or not np.isfinite(error) or error < 0 for error in errors)
+                    or not item["input_shape"]
+                    or any(type(size) is not int or size <= 0 for size in item["input_shape"])):
+                return False
+        return True
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
 
 
 def cmd_calibrate(args):
@@ -293,20 +341,15 @@ def cmd_calibrate(args):
     directory = args.out or ART
     directory.mkdir(parents=True, exist_ok=True)
     policy = None
-    blocks = args.blocks or list(range(SCOPES[args.module][1]))
-    if args.shard:
-        k, n = (int(x) for x in args.shard.split("/"))
-        blocks = blocks[k::n]
     expc = la.EXPCS[la.bits_key(args.bits)]
     done = []
-    for i in blocks:
+    for i in args.blocks:
         out = directory / f"{args.module}_b{i:02d}_{la.bits_key(args.bits)}bit.pt"
         if out.exists() and not args.force:
             saved = torch.load(out, map_location="cpu", weights_only=True, mmap=True)["report"]
             if saved.get("block_index") != i or any(saved.get(k) != v for k, v in recipe.items()):
                 raise ValueError(f"different vision calibration at {out}; use --force or a fresh --out")
-            if args.epochs1 == args.epochs2 == 2:
-                check_block(saved, nobs, nobs, out)
+            check_block(saved, nobs, nobs, out, epochs=(args.epochs1, args.epochs2))
             log("skip-existing", block=f"{args.module}{i}")
             done.append({"block": i, "skipped": True})
             continue
@@ -340,7 +383,7 @@ def cmd_calibrate(args):
         calibration_device = str(next(work.parameters()).device)
         weights, packed, report = q.export("")
         t4 = time.monotonic()
-        torch.save({"weights": weights, "packed": packed, "report": {
+        save_capture({"weights": weights, "packed": packed, "report": {
             **recipe, "expc": expc, "block_index": i,
             "scope": f"{args.module} block {i} ({SCOPES[args.module][0]}{i})",
             "calibration_device": calibration_device,
@@ -366,7 +409,11 @@ def cmd_calibrate(args):
 @torch.no_grad()
 def cmd_capture_root(args):
     """Capture the action, time and final normalization projections."""
-    check_checkpoint(json.loads((CAP / "manifest.json").read_text()))
+    vision_info(args.obs)
+    missing = [j for j in range(args.obs) if not root_complete(read_root(j), args.linears)]
+    if not missing:
+        log("capture-root-complete", obs=args.obs)
+        return
     policy = runtime.load_policy()
     model = policy._model
     buf = {n: [] for n in args.linears}
@@ -377,14 +424,18 @@ def cmd_capture_root(args):
                             "teacher": o.detach().to("cpu", copy=True)})
         handles.append(model.get_submodule(n).register_forward_hook(grab))
     obs, _ = calib_observations(args.obs)
-    for j, o in enumerate(obs):
+    for j in missing:
         torch.manual_seed(runtime.SEED + j)
-        policy.infer(o)
+        policy.infer(obs[j])
         d = odir(j)
         d.mkdir(parents=True, exist_ok=True)
-        previous = torch.load(d / "R.pt", weights_only=True) if (d / "R.pt").exists() else {}
-        previous.update(buf)
-        torch.save(previous, d / "R.pt")
+        previous = read_root(j)
+        for name in args.linears:
+            if not root_complete(previous, [name]):
+                previous[name] = buf[name]
+        if not root_complete(previous, args.linears):
+            raise ValueError(f"root capture is incomplete at observation {j}")
+        save_capture(previous, d / "R.pt")
         buf = {n: [] for n in args.linears}
         log("captured-root", obs=j)
     for h in handles:
@@ -392,6 +443,31 @@ def cmd_capture_root(args):
     log("capture-root-done", obs=len(obs))
     del policy, model
     torch.cuda.empty_cache()
+
+
+def read_root(j):
+    try:
+        data = torch.load(odir(j) / "R.pt", map_location="cpu", weights_only=True, mmap=True)
+    except (FileNotFoundError, RuntimeError, ValueError, EOFError, pickle.UnpicklingError, IndexError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def root_complete(records, linears=runtime.EXPERT_EXTRA_LINEARS):
+    for name in linears:
+        calls = records.get(name)
+        if not isinstance(calls, list) or len(calls) != runtime.DENOISE_STEPS:
+            return False
+        rows = root_rows(name)
+        for call in calls:
+            if not isinstance(call, dict):
+                return False
+            x, teacher = call.get("x"), call.get("teacher")
+            if (not torch.is_tensor(x) or not torch.is_tensor(teacher) or x.ndim < 2
+                    or x.shape[:-1] != teacher.shape[:-1] or not x.numel() or not teacher.numel()
+                    or x.numel() != rows * x.shape[-1]):
+                return False
+    return True
 
 
 class RootUnit(torch.nn.Module):
@@ -409,8 +485,10 @@ def root_calls(name, nobs, rows_per_call=runtime.ROOT_BATCH_ROWS):
     """Rows of a pointwise Linear are independent, so flatten and use real minibatches."""
     xs, ts = [], []
     for j in range(nobs):
-        per = torch.load(odir(j) / "R.pt", weights_only=True)[name]
-        for c in per:
+        records = read_root(j)
+        if not root_complete(records, [name]):
+            raise ValueError(f"incomplete root capture for {name} at observation {j}; run capture-root")
+        for c in records[name]:
             xs.append(c["x"].reshape(-1, c["x"].shape[-1]).float())
             ts.append(c["teacher"].reshape(-1, c["teacher"].shape[-1]).float())
     x, t = torch.cat(xs), torch.cat(ts)
@@ -424,18 +502,32 @@ def cmd_run_root(args):
     """Calibrate the action, timestep and final normalization projections."""
     from safetensors import safe_open
 
+    from interquant.bundle import check_root_projection
+
     ART.mkdir(parents=True, exist_ok=True)
-    nobs = args.obs or json.loads((CAP / "manifest.json").read_text())["obs"]
+    info = vision_info(args.obs or None)
+    nobs = args.obs or info["obs"]
     expc = la.EXPCS[la.bits_key(args.bits)]
     for name in args.linears:
         out = ART / f"root_{name}_{la.bits_key(args.bits)}bit.pt"
         if out.exists() and not args.force:
+            try:
+                saved = torch.load(out, map_location="cpu", weights_only=True, mmap=True)
+                report = saved["report"]
+                check_block(report, nobs, root_batches(name, nobs), out, epochs=(args.epochs1, args.epochs2))
+                if (report["bits"] != args.bits or report["expc"] != expc or report["modules"] != "R"
+                        or report["block_index"] != name or report["backend"] != runtime.DENSE
+                        or report["layers"] != [f"{name}.linear"]):
+                    raise ValueError("projection identity does not match")
+                check_root_projection(name, saved, args.bits)
+            except Exception as exc:
+                raise ValueError(f"invalid existing root projection at {out}: {exc}; use --force to replace") from exc
             log("skip-existing", block=name)
             continue
+        calls, teachers = root_calls(name, nobs)
         with safe_open(runtime.CHECKPOINT / "model.safetensors", framework="pt", device="cpu") as checkpoint:
             weight = checkpoint.get_tensor(f"{name}.weight").float()
             bias = checkpoint.get_tensor(f"{name}.bias").float()
-        calls, teachers = root_calls(name, nobs)
         unit = RootUnit(weight.shape[1], weight.shape[0], True)
         with torch.no_grad():
             unit.linear.weight.copy_(weight)
@@ -466,7 +558,7 @@ def cmd_run_root(args):
         full = {f"{name}.{k.split('.')[-1]}": v for k, v in weights.items()}
         packed_full = {f"{name}.{k.split('.')[-1]}": v for k, v in packed.items()}
         bytes_full = {f"{name}.{k.split('.')[-1]}": v for k, v in report.items()}
-        torch.save({"weights": full, "packed": packed_full, "report": {
+        save_capture({"weights": full, "packed": packed_full, "report": {
             "bits": args.bits, "expc": expc, "modules": "R", "block_index": name,
             "scope": f"root linear {name} (single-Linear correction unit)",
             "observations": nobs, "calls": len(calls),

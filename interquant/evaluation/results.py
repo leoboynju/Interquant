@@ -10,7 +10,14 @@ import tempfile
 import numpy as np
 
 from interquant import runtime
-from interquant.calibration.recipe import RELEASE_VISION, check_block, check_recipe
+from interquant.calibration.recipe import (
+    RELEASE_VISION,
+    check_block,
+    check_recipe,
+    check_root_values,
+    root_batches,
+    select_blocks,
+)
 
 SUITES = tuple(runtime.SUITE_MAX_STEPS)
 TASKS, TRIALS, ACTION_HORIZON = 10, 50, runtime.ACTION_HORIZON
@@ -255,6 +262,19 @@ def check_reference():
 
 def self_check():
     """Check that the bootstrap and representative invalid episodes are handled."""
+    for module in runtime.SCOPES:
+        assert select_blocks(module, [1, 3, 5, 7], "0/2") == [1, 5]
+        assert select_blocks(module, [1, 3, 5, 7], "1/2") == [3, 7]
+        for blocks, shard in (([99], None), ([-1], None), (None, "2/2"), ([1], "0/2")):
+            with np.testing.assert_raises(ValueError):
+                select_blocks(module, blocks, shard)
+    assert [root_batches(name, 320) for name in runtime.EXPERT_EXTRA_LINEARS] == [125, 125, 13, 13, 13]
+    weight = np.zeros((32, 1024), dtype=np.float32)
+    entry = dict.fromkeys((*runtime.PACKED_FIELDS, "bias"), np.ones(1, dtype=np.float32))
+    check_root_values("action_out_proj", [32, 1024], weight, entry)
+    for w, data in ((weight.T, entry), (weight, {**entry, "scale": np.array([np.nan])})):
+        with np.testing.assert_raises(ValueError):
+            check_root_values("action_out_proj", [32, 1024], w, data)
     for success, percent in ((True, 100.0), (False, 0.0)):
         records = {(suite, task, trial): {"success": success}
                    for suite in SUITES for task in range(TASKS) for trial in range(TRIALS)}

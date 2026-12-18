@@ -10,6 +10,8 @@ from interquant.calibration import recipe
 from interquant.evaluation import libero, results
 
 BITS = (2, 2.5, 3, 4)
+CHECK_BLOCKS = ["V:0", "V:13", "V:26", "L:0", "L:9", "L:17", "E:0", "E:9", "E:17"]
+CHECK_OBS = 4
 
 
 def calibration_arguments(parser):
@@ -19,8 +21,8 @@ def calibration_arguments(parser):
     root = stages.add_parser("capture-root")
     root.add_argument("--obs", type=int, default=recipe.OBSERVATIONS)
     check = stages.add_parser("check")
-    check.add_argument("--blocks", nargs="+", default=["V:0", "V:13", "V:26", "L:0", "L:9", "L:17", "E:0", "E:9", "E:17"])
-    check.add_argument("--obs", type=int, default=4)
+    check.add_argument("--blocks", nargs="+", default=CHECK_BLOCKS)
+    check.add_argument("--obs", type=int, default=CHECK_OBS)
     vision = stages.add_parser("vision")
     vision.set_defaults(module="V")
     vision.add_argument("--out", type=Path, default=runtime.ARTIFACTS)
@@ -49,6 +51,18 @@ def calibration_arguments(parser):
 def calibrate(args, parser):
     if (args.stage is None) == (args.pipeline_bits is None):
         parser.error("use --bits for the full run, or specify a stage followed by its options")
+    if args.stage in ("vision", "language", "expert"):
+        try:
+            args.blocks = recipe.select_blocks(args.module, args.blocks, args.shard)
+        except ValueError as error:
+            parser.error(str(error))
+    if args.stage == "check":
+        for spec in args.blocks:
+            module, _, index = spec.partition(":")
+            if module not in runtime.SCOPES or not index.isdecimal() or int(index) >= runtime.SCOPES[module][1]:
+                parser.error(f"invalid replay block: {spec}")
+    if args.stage in ("capture-root", "projections") and len(set(args.linears)) != len(args.linears):
+        parser.error("--linears must be distinct")
     from interquant.calibration import capture, interaction
 
     if args.stage:
@@ -62,10 +76,14 @@ def calibrate(args, parser):
     if not (capture.CAP / "manifest.json").exists():
         subprocess.run([*command, "capture"], check=True)
     capture.vision_info(recipe.OBSERVATIONS)
-    if not all((capture.odir(i) / "R.pt").is_file() for i in range(recipe.OBSERVATIONS)):
+    if not all(capture.root_complete(capture.read_root(j)) for j in range(recipe.OBSERVATIONS)):
         subprocess.run([*command, "capture-root"], check=True)
-    subprocess.run([*command, "check"], check=True)
+    if not capture.replay_check_complete(CHECK_BLOCKS, CHECK_OBS):
+        subprocess.run([*command, "check"], check=True)
     for stage in ("vision", "language", "prefix", "expert", "projections"):
+        if stage == "prefix" and not interaction.missing_prefixes(
+                runtime.KV_ARTIFACTS, args.pipeline_bits, recipe.OBSERVATIONS):
+            continue
         subprocess.run([*command, stage, "--bits", f"{args.pipeline_bits:g}"], check=True)
 
 

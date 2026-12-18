@@ -2,6 +2,7 @@
 
 import copy
 import json
+import pickle
 import time
 
 import numpy as np
@@ -116,9 +117,19 @@ def finish_stage2(q, path, report):
                   peak_allocated_mib=torch.cuda.max_memory_allocated() / 2**20,
                   peak_reserved_mib=torch.cuda.max_memory_reserved() / 2**20,
                   timing_s={**timing, "stage2": stage2_s, "total": total})
-    torch.save({"weights": weights, "packed": packed, "report": report}, path)
+    fc.save_capture({"weights": weights, "packed": packed, "report": report}, path)
     log("kv-block-done", module=q.module, block=q.layer, bits=report["bits"], protocol=report["protocol"],
         total_s=total, measurements=exported)
+
+
+def load_block(path, module, layer, bits, observations):
+    artifact = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    report = artifact["report"]
+    if (report["modules"], report["bits"], report["block_index"]) != (module, bits, layer):
+        raise ValueError(f"different calibration block at {path}")
+    calls = observations if module == "L" else observations * runtime.DENOISE_STEPS
+    check_block(report, observations, calls, path)
+    return artifact
 
 
 def run(args):
@@ -128,24 +139,25 @@ def run(args):
     if args.obs != info["obs"]:
         raise ValueError("Observation count differs from FP capture")
     args.out.mkdir(parents=True, exist_ok=True)
+    pending = []
+    sources = language_sources(args.out, args.bits) if module == "E" else None
+    for layer in args.blocks:
+        path = args.out / f"{module}_b{layer:02d}_{args.bits:g}bit.pt"
+        if path.exists():
+            load_block(path, module, layer, args.bits, args.obs)
+            if module == "E" and path.stat().st_mtime_ns < sources[layer]:
+                raise ValueError(f"{path} predates its language weights; use a fresh calibration directory")
+            log("skip-existing-kv", module=module, block=layer, bits=args.bits)
+            continue
+        if module == "E" and not prefix_complete(args.out, layer, args.bits, args.obs, sources[layer]):
+            raise ValueError(f"missing or stale prefix for expert block {layer}; run calibrate prefix first")
+        pending.append((layer, path))
+    if not pending:
+        return
     policy = runtime.load_policy(device="cpu" if module == "L" else "cuda")
     model = policy._model
     fc.set_eager(model, module)
-    blocks = list(range(18))
-    if args.shard:
-        rank, total = map(int, args.shard.split("/"))
-        blocks = blocks[rank::total]
-    if args.blocks:
-        blocks = [i for i in blocks if i in args.blocks]
-    for layer in blocks:
-        path = args.out / f"{module}_b{layer:02d}_{args.bits:g}bit.pt"
-        if path.exists():
-            saved = torch.load(path, map_location="cpu", weights_only=True, mmap=True)["report"]
-            if (saved["modules"], saved["bits"], saved["block_index"]) != (module, args.bits, layer):
-                raise ValueError(f"different calibration block at {path}")
-            check_block(saved, args.obs, args.obs if module == "L" else args.obs * runtime.DENOISE_STEPS, path)
-            log("skip-existing-kv", module=module, block=layer, bits=args.bits)
-            continue
+    for layer, path in pending:
         block = model.get_submodule(f"{fc.SCOPES[module][0]}{layer}")
         prepared = time.monotonic()
         calls, teachers = fc.block_calls(module, layer, args.obs, model)
@@ -188,27 +200,45 @@ def run(args):
         torch.cuda.empty_cache()
 
 
+def language_sources(directory, bits):
+    # Prefix i depends on every language layer through i.
+    latest = 0
+    sources = []
+    for layer in range(runtime.SCOPES["L"][1]):
+        path = directory / f"L_b{layer:02d}_{bits:g}bit.pt"
+        latest = max(latest, path.stat().st_mtime_ns)
+        sources.append(latest)
+    return sources
+
+
+def missing_prefixes(directory, bits, observations):
+    return [i for i, source in enumerate(language_sources(directory, bits))
+            if not prefix_complete(directory, i, bits, observations, source)]
+
+
 def capture_prefix(args):
+    fc.vision_info(args.obs)
+    layers = [load_block(args.out / f"L_b{i:02d}_{args.bits:g}bit.pt", "L", i, args.bits, args.obs)["packed"]
+              for i in range(runtime.SCOPES["L"][1])]
+    needed = missing_prefixes(args.out, args.bits, args.obs)
+    if not needed:
+        log("skip-existing-prefix", bits=args.bits, observations=args.obs)
+        return
     policy = runtime.load_policy()
     model = policy._model
-    for layer in range(18):
-        path = args.out / f"L_b{layer:02d}_{args.bits:g}bit.pt"
-        artifact = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-        report = artifact["report"]
-        if (report["modules"], report["bits"], report["block_index"]) != ("L", args.bits, layer):
-            raise ValueError(f"unexpected language block: {path}")
-        check_block(report, args.obs, args.obs, path)
-        with torch.no_grad():
-            for name, entry in artifact["packed"].items():
+    with torch.no_grad():
+        for layer, packed in enumerate(layers):
+            for name, entry in packed.items():
                 model.get_submodule(f"{runtime.L_PREFIX}{layer}.{name}").weight.copy_(decode_packed(entry))
-    caches = [[] for _ in range(18)]
+    del layers
+    caches = {layer: [] for layer in needed}
     original = model.denoise_step
     counter = 0
 
     def denoise(state, mask, cache, x_t, timestep):
         nonlocal counter
         if counter == 0:
-            for i in range(18):
+            for i in needed:
                 caches[i].append((cache.key_cache[i].detach().cpu().clone(),
                                   cache.value_cache[i].detach().cpu().clone()))
         counter += 1
@@ -227,7 +257,24 @@ def capture_prefix(args):
     model.denoise_step = original
     dest = args.out / f"prefix_{args.bits:g}bit"
     dest.mkdir(parents=True, exist_ok=True)
-    for i, kv in enumerate(caches):
-        torch.save({"protocol": PROTOCOL, "observations": args.obs, "bits": args.bits, "kv": kv},
-                   dest / f"L_b{i:02d}.pt")
+    for i, kv in caches.items():
+        fc.save_capture({"protocol": PROTOCOL, "observations": args.obs, "bits": args.bits,
+                         "block_index": i, "kv": kv}, dest / f"L_b{i:02d}.pt")
     log("kv-prefix-capture-done", observations=args.obs, bits=args.bits)
+
+
+def prefix_complete(directory, layer, bits, observations, source_time):
+    prefix_path = directory / f"prefix_{bits:g}bit" / f"L_b{layer:02d}.pt"
+    try:
+        if prefix_path.stat().st_mtime_ns < source_time:
+            return False
+        artifact = torch.load(prefix_path, map_location="cpu", weights_only=True, mmap=True)
+        # π₀.₅ LIBERO caches one KV head for 3 × 256 image tokens and 200 text positions.
+        return (isinstance(artifact, dict) and artifact.get("block_index", layer) == layer
+                and artifact["protocol"] == PROTOCOL and artifact["bits"] == bits
+                and len(artifact["kv"]) == artifact["observations"] == observations
+                and all(isinstance(pair, (tuple, list)) and len(pair) == 2
+                        and all(torch.is_tensor(t) and t.shape == (1, 1, 968, 256) and t.dtype == torch.bfloat16
+                                for t in pair) for pair in artifact["kv"]))
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, EOFError, IndexError, pickle.UnpicklingError):
+        return False

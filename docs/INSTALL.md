@@ -20,27 +20,15 @@ The script fetches these checkouts into `third_party/`:
 | `libero` | [Lifelong-Robot-Learning/LIBERO](https://github.com/Lifelong-Robot-Learning/LIBERO) | `f78abd68ee283de9f9be3c8f7e2a9ad60246e95c` (OpenPI's LIBERO submodule revision) |
 | `LiftQuant` | [Heliulu/LiftQuant](https://github.com/Heliulu/LiftQuant) | `72b3875c770e4579639931fed89dc95e4067edac` |
 
-`env.sh` puts OpenPI, its bundled client, LIBERO and LiftQuant on `PYTHONPATH`. It sets the tokenizer cache and creates LIBERO's local configuration. If you move the working files, recreate `libero_config/config.yaml` by moving the old file aside and sourcing `env.sh` again. The full teacher capture alone takes about 36 GiB. Allow additional disk space for the training data, checkpoints, calibrated blocks and each exported model.
+`env.sh` adds InterQuant, OpenPI, its bundled client, LIBERO and LiftQuant to `PYTHONPATH`. You can then run `python -m interquant` from any directory. It sets the tokenizer cache and creates LIBERO's local configuration. If you move the working files, recreate `libero_config/config.yaml` by moving the old file aside and sourcing `env.sh` again. The full teacher capture alone takes about 36 GiB. Allow additional disk space for the training data, checkpoints, calibrated blocks and each exported model.
 
 For [released model inference](../README.md#run-a-released-policy), stop here. The SM89 kernels compile with `libnvrtc.so.12` from the PyTorch CUDA dependencies. Run on a device with compute capability 8.9 and set the correct EGL device on multi-GPU hosts. The following sections prepare a new calibration run.
 
 ## Prepare the original policy
 
-Use the public `pi05_libero` checkpoint from [OpenPI’s LIBERO benchmark](https://github.com/Physical-Intelligence/openpi/blob/215abfb217dbac7d5f1273282331b9b1866c0479/examples/libero/README.md#results). The commands below require the Google Cloud CLI and curl. Run them once in a fresh working directory, after reviewing the providers' terms. Keep `pi05` in the input directory name: the pinned converter uses it to select the expert architecture.
+Follow the [download and conversion commands](../README.md#openpi-checkpoint) for the public `pi05_libero` checkpoint from [OpenPI’s LIBERO benchmark](https://github.com/Physical-Intelligence/openpi/blob/215abfb217dbac7d5f1273282331b9b1866c0479/examples/libero/README.md#results). Keep `pi05` in the input directory name: the [pinned converter](https://github.com/Physical-Intelligence/openpi/blob/215abfb217dbac7d5f1273282331b9b1866c0479/examples/convert_jax_model_to_pytorch.py) uses the path to select the expert architecture.
 
-```bash
-mkdir -p "$PI05_MODEL_ROOT/jax" "$OPENPI_DATA_HOME/big_vision"
-gcloud storage cp --recursive gs://openpi-assets/checkpoints/pi05_libero/ "$PI05_MODEL_ROOT/jax/"
-JAX_DIR="$PI05_MODEL_ROOT/jax/pi05_libero"
-python "$OPENPI_SRC/examples/convert_jax_model_to_pytorch.py" \
-  --checkpoint-dir "$JAX_DIR" --config-name pi05_libero --precision bfloat16 \
-  --output-path "$PI05_MODEL_ROOT/original"
-cp -R "$JAX_DIR/assets" "$PI05_MODEL_ROOT/original/"
-curl -fL https://storage.googleapis.com/big_vision/paligemma_tokenizer.model \
-  -o "$OPENPI_DATA_HOME/big_vision/paligemma_tokenizer.model"
-```
-
-The output must include `original/model.safetensors` and `original/assets/physical-intelligence/libero/norm_stats.json`. The converter creates the expert's unused vocabulary head at initialization; its values can vary between conversions. The action path calls the expert backbone and `action_out_proj` directly.
+InterQuant expects `original/model.safetensors` (PyTorch BF16) and `original/assets/physical-intelligence/libero/norm_stats.json` under `PI05_MODEL_ROOT`. Copy the statistics from the checkpoint itself: the converter looks for `assets/` in its parent directory. The converter initializes the unused expert vocabulary head randomly. Action inference calls the expert backbone and `action_out_proj` directly.
 
 ## Prepare the calibration data
 
@@ -53,13 +41,17 @@ hf download physical-intelligence/libero --repo-type dataset \
 python -m interquant prepare
 ```
 
-The sampler writes 320 observations to `calibration/calib_320.npz` under `PI05_MODEL_ROOT`. Continue with [calibration and export](../README.md#train-and-export-a-2-bit-quantized-policy).
+The sampler writes 320 observations to `calibration/calib_320.npz` under `PI05_MODEL_ROOT`. Continue with [calibration and export](../README.md#calibrate-and-export).
 
 ## Individual calibration stages
 
 The released weights and [reference results](../reference/libero.csv) use the third, masked vision-tower call for vision calibration (`masked_placeholder`). This selection applies only to the vision reconstruction loss. Policy inference and language-prefix capture use the standard OpenPI inputs. Completed blocks are reused. Use a fresh `PI05_MODEL_ROOT` if the checkpoint, dataset or capture protocol changes. Transform initialization can vary across runs.
 
 `python -m interquant calibrate --bits 2` runs `capture`, `capture-root`, `check`, `vision`, `language`, `prefix`, `expert` and `projections` in that order. Use `python -m interquant calibrate --help` to select a stage. For example, after capture, `python -m interquant calibrate language --bits 2 --blocks 0` fits only the first language block.
+
+To resume, repeat the same command. InterQuant checks the replay report and all 18 prefix files before loading a model. It recaptures only observations with missing or incomplete root projections, preserving valid projections. If a saved projection fails validation, use `calibrate projections --bits 2 --linears NAME --force` to replace that projection. Keep the original file timestamps when moving calibration artifacts: each prefix must be at least as recent as the language layers it depends on.
+
+For `vision`, `language` and `expert`, `--blocks` selects distinct, zero-based indices in the order given. `--shard RANK/TOTAL` then takes every `TOTAL`-th entry starting at `RANK`. For example, `--blocks 1 3 5 7 --shard 0/2` selects blocks 1 and 5. The rank must start at zero and be less than the number of shards. Each shard must have at least one block.
 
 To build a language-only policy, run `python -m interquant calibrate capture` once, then `python -m interquant calibrate language --bits 2` and `python -m interquant build --modules L --bits 2 --out work/bundles/L_2bit`. Expert calibration always uses both prefixes, even for an expert-only export.
 
